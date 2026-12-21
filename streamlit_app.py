@@ -1,104 +1,91 @@
 import re
-from datetime import datetime, timezone
 from difflib import SequenceMatcher
-
 import requests
-from bs4 import BeautifulSoup
 import streamlit as st
 
-NSE_PORTAL = "https://data.nseindia.com/investor-ipo"
-NSE_ISSUES = "https://www.nseindia.com/market-data/all-upcoming-issues-ipo"
-SEBI_FILINGS = "https://www.sebi.gov.in/filings/public-issues.html"
-
+BASE = "https://ipos.markets/api/v1/subscription"
 st.set_page_config(page_title="IPO Pulse", page_icon="📊", layout="centered")
 st.title("📊 IPO Pulse")
-st.caption("IPO research from verifiable sources. No grey-market premiums.")
-st.write("Enter only an IPO company name. IPO Pulse will try to look up published information automatically.")
+st.caption("Experimental IPO subscription lookup. Enter only a company name.")
 
 
-def normalize(text):
-    text = re.sub(r"[^a-z0-9 ]", " ", str(text).lower())
-    text = re.sub(r"\b(limited|ltd|india|private|pvt|ipo)\b", " ", text)
-    return " ".join(text.split())
+def key(name):
+    name = re.sub(r"[^a-z0-9 ]+", " ", str(name).lower())
+    return " ".join(w for w in name.split() if w not in {"limited", "ltd", "india", "ipo", "private", "pvt"})
 
 
-@st.cache_data(ttl=900, show_spinner=False)
-def load_ipo_rows():
-    """Best-effort public-page lookup, not an official exchange API or licensed feed."""
-    response = requests.get(
-        NSE_PORTAL,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; IPO-Pulse/0.2)"},
-        timeout=12,
-    )
+@st.cache_data(ttl=300)
+def catalog():
+    response = requests.get(BASE, timeout=20)
     response.raise_for_status()
-    soup = BeautifulSoup(response.text, "html.parser")
-    extracted = []
-    for table in soup.find_all("table"):
-        trs = table.find_all("tr")
-        if not trs:
-            continue
-        headings = [re.sub(r"\s+", " ", x.get_text(" ", strip=True)).lower() for x in trs[0].find_all(["th", "td"])]
-        if not headings or not any("company name" in h for h in headings):
-            continue
-        for tr in trs[1:]:
-            cells = tr.find_all(["th", "td"], recursive=False)
-            if len(cells) != len(headings):
-                continue
-            record = {headings[i]: cells[i].get_text(" ", strip=True) for i in range(len(cells))}
-            if record.get("company name"):
-                extracted.append(record)
-    return extracted
+    data = response.json()
+    if not isinstance(data, dict) or not isinstance(data.get("issues"), list):
+        raise ValueError("Unexpected API catalog format")
+    return data["issues"]
 
 
-with st.form("search_form"):
-    name = st.text_input("IPO company name", placeholder="e.g. Carlsberg India", max_chars=120)
-    search = st.form_submit_button("Analyse IPO", use_container_width=True)
+@st.cache_data(ttl=300)
+def detail(identifier):
+    response = requests.get(BASE, params={"symbol": identifier}, timeout=15)
+    response.raise_for_status()
+    data = response.json()
+    if not isinstance(data, dict):
+        raise ValueError("Unexpected IPO response format")
+    return data
 
-if search:
-    name = name.strip()
+
+with st.form("lookup"):
+    company = st.text_input("IPO company name", placeholder="e.g. Atomberg Technologies", max_chars=120)
+    submitted = st.form_submit_button("Analyse IPO", use_container_width=True)
+
+if submitted:
+    name = company.strip()
     if not name:
-        st.warning("Please enter an IPO company name.")
+        st.warning("Enter an IPO company name.")
     else:
-        st.subheader(name)
-        with st.spinner("Checking the NSE IPO information page…"):
-            try:
-                items = load_ipo_rows()
-                data_error = None
-            except (requests.RequestException, ValueError) as exc:
-                items, data_error = [], type(exc).__name__
-        matches = []
-        target = normalize(name)
-        for row in items:
-            company = row.get("company name", "")
-            candidate = normalize(company)
-            if target and candidate:
-                ratio = SequenceMatcher(None, target, candidate).ratio()
-                if target == candidate or (len(target) >= 5 and ratio >= 0.78):
-                    matches.append((ratio, row))
-        matches.sort(key=lambda pair: pair[0], reverse=True)
-        if matches:
-            best_score, best = matches[0]
-            st.success("A possible IPO listing was found in the published NSE portal page.")
-            st.write("**Matched company:**", best.get("company name"))
-            for k, v in best.items():
-                if k != "company name" and v:
-                    st.write(f"**{k.title()}:** {v}")
-            if best_score < 0.999:
-                st.warning("The company name is an approximate match. Verify it before relying on the information.")
-            st.caption("Source: NSE Investor IPO portal. Values reflect what its web page returned when checked, not guaranteed current prices or consolidated exchange bids.")
-        else:
-            st.warning("No verified company match was retrieved automatically.")
-            if data_error:
-                st.caption(f"The official page could not be read by this app ({data_error}).")
-            elif not items:
-                st.caption("The page did not provide a readable IPO table. It may load data dynamically or restrict automated requests.")
-            else:
-                st.caption("The company was not in the table returned by the NSE page. This does not mean the IPO does not exist.")
-        st.info("Institutional, HNI and retail demand scoring is not connected or validated yet. Missing data is never estimated.")
-        st.link_button("Check official NSE IPO portal", NSE_PORTAL)
-        st.link_button("Check NSE current IPO listings", NSE_ISSUES)
-        st.link_button("Check SEBI prospectuses", SEBI_FILINGS)
-        st.caption(f"Page lookup attempted: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}. Cached results may be up to 15 minutes old.")
+        try:
+            with st.spinner("Looking up published IPO subscription records..."):
+                issues = catalog()
+                lookup = key(name)
+                ranked = []
+                for entry in issues:
+                    candidate = key(entry.get("name", ""))
+                    score = SequenceMatcher(None, lookup, candidate).ratio() if lookup and candidate else 0
+                    if lookup == candidate or (len(lookup) >= 5 and score >= 0.83):
+                        ranked.append((score, entry))
+                ranked.sort(key=lambda x: x[0], reverse=True)
+                if not ranked:
+                    st.warning("No matching IPO found in this source. Try the full registered company name.")
+                else:
+                    score, record = ranked[0]
+                    identifier = record.get("symbol") or record.get("slug") or record.get("bse")
+                    ipo = detail(identifier) if identifier else {}
+                    st.subheader(str(ipo.get("name") or record.get("name") or name))
+                    if score < 0.999:
+                        st.warning("Approximate company-name match. Verify the company before using this record.")
+                    st.write("**Status:**", ipo.get("status") or record.get("status") or "Not stated")
+                    st.write("**Board:**", ipo.get("board") or record.get("board") or "Not stated")
+                    st.write("**Data timestamp:**", ipo.get("as_of") or record.get("as_of") or "Not stated")
+                    basis = ipo.get("basis") or record.get("basis")
+                    st.write("**Subscription data basis:**", basis or "Unknown")
+                    total = ipo.get("total_times")
+                    if basis == "exact" and isinstance(total, (float, int)):
+                        st.metric("Reported overall subscription", f"{total:.2f}x")
+                    elif basis == "lower_bound" and isinstance(ipo.get("lower_bound_times"), (float, int)):
+                        st.metric("Subscription lower bound (not exact)", f"At least {ipo['lower_bound_times']:.2f}x")
+                    else:
+                        st.info("A reliable overall subscription multiple is not provided.")
+                    cats = ipo.get("categories") or {}
+                    labels = {"QIB": "Institutional (QIB)", "NII": "Non-institutional (NII / HNI)", "RII": "Retail (RII)"}
+                    for code, label in labels.items():
+                        category = cats.get(code) or {}
+                        times = category.get("times") if isinstance(category, dict) else None
+                        st.write(f"**{label}:** {times:.2f}x" if isinstance(times, (float, int)) else f"**{label}:** Not available")
+                    st.caption("Source: ipos.markets public subscription API, which describes its inputs as exchange-derived. This is a third-party source, not an official NSE/BSE API. Independently verify important figures.")
+                    st.caption("Demand score, valuation analysis and listing prediction have not been implemented or validated.")
+        except (requests.RequestException, ValueError) as exc:
+            st.error(f"The data provider could not be reached or returned unsupported data ({type(exc).__name__}). Please retry later.")
+        st.link_button("Check official NSE IPO records", "https://www.nseindia.in/market-data/all-upcoming-issues-ipo")
 
 st.divider()
-st.caption("Experimental, informational prototype. Not GMP, a listing-price prediction, or investment advice. Confirm source permissions before public/commercial data reuse.")
+st.caption("Initial research prototype only. No GMP, listing-return forecast or investment recommendation. Third-party API availability and commercial-reuse rights require verification before broader publication.")
